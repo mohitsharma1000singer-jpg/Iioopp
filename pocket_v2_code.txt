@@ -1,0 +1,578 @@
+set -e
+mkdir -p runtime/src/main/java/pkl/runtime app/src/main/java/pkl/compiler
+cat > settings.gradle <<'PKL_END'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+include ':app', ':runtime'
+PKL_END
+cat > build.gradle <<'PKL_END'
+plugins { id 'com.android.application' version '8.7.3' apply false }
+PKL_END
+cat > runtime/build.gradle <<'PKL_END'
+plugins { id 'com.android.application' }
+android {
+    namespace 'pkl.runtime'
+    compileSdk 35
+    defaultConfig { applicationId 'pkl.placeholder.app'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+    lint { checkReleaseBuilds false }
+}
+PKL_END
+cat > runtime/src/main/AndroidManifest.xml <<'PKL_END'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:label="PKLAPPNAME" android:theme="@android:style/Theme.DeviceDefault">
+    <activity android:name="pkl.runtime.Main" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>
+PKL_END
+cat > runtime/src/main/java/pkl/runtime/Main.java <<'PKL_END'
+package pkl.runtime;
+import android.app.Activity;
+import android.os.Bundle;
+import android.widget.*;
+import java.io.*;
+import java.math.*;
+import java.util.*;
+
+public class Main extends Activity {
+    final Map<String, TextView> widgets = new HashMap<>();
+    final Map<String, Object> vars = new HashMap<>();
+    LinearLayout box;
+
+    interface Val { Object get() throws Exception; }
+    interface Act { void run() throws Exception; }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setFitsSystemWindows(true);
+        try (DataInputStream in = new DataInputStream(getAssets().open("app.pkb"))) {
+            for (int n = in.readInt(); n > 0; n--) {
+                int op = in.readByte();
+                String id = in.readUTF();
+                if (op == 1) {
+                    TextView t = new TextView(this);
+                    t.setText(in.readUTF()); t.setTextSize(20);
+                    add(id, t);
+                } else if (op == 3) {
+                    EditText t = new EditText(this);
+                    t.setHint(in.readUTF());
+                    if (in.readBoolean()) t.setInputType(2 | 4096 | 8192);
+                    add(id, t);
+                } else if (op == 4) {
+                    vars.put(id, expr(in).get());
+                } else {
+                    Act act = block(in);
+                    Button btn = new Button(this);
+                    btn.setText(id); btn.setAllCaps(false);
+                    btn.setOnClickListener(v -> {
+                        try { act.run(); } catch (Exception e) { say(e.getMessage()); }
+                    });
+                    box.addView(btn);
+                }
+            }
+        } catch (Exception e) {
+            say("ऐप का कोड नहीं चला: " + e.getMessage());
+        }
+        ScrollView s = new ScrollView(this);
+        s.addView(box);
+        setContentView(s);
+    }
+
+    void add(String id, TextView t) { widgets.put(id, t); box.addView(t); }
+
+    void say(String s) {
+        box.announceForAccessibility(s);
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    static String show(Object o) {
+        if (!(o instanceof Double)) return String.valueOf(o);
+        double d = (Double) o;
+        if (Double.isNaN(d) || Double.isInfinite(d)) return "संख्या बहुत बड़ी है";
+        return new BigDecimal(d).round(new MathContext(12)).stripTrailingZeros().toPlainString();
+    }
+
+    static double num(Object o) throws Exception {
+        try { return o instanceof Double ? (Double) o : Double.parseDouble(o.toString().trim()); }
+        catch (NumberFormatException e) { throw new Exception("सही संख्या लिखें"); }
+    }
+
+    Val expr(DataInputStream in) throws IOException {
+        int tag = in.readByte();
+        if (tag == 1) { double d = in.readDouble(); return () -> d; }
+        if (tag == 6) {
+            String op = in.readUTF();
+            Val a = expr(in), b = expr(in);
+            return () -> calc(op, a.get(), b.get());
+        }
+        String s = in.readUTF();
+        if (tag == 2) return () -> s;
+        if (tag == 3) return () -> vars.get(s);
+        if (tag == 4) return () -> widgets.get(s).getText().toString();
+        return () -> {
+            String text = widgets.get(s).getText().toString();
+            if (text.trim().isEmpty()) throw new Exception("पहले दोनों संख्याएँ या ज़रूरी बॉक्स भरें");
+            return num(text);
+        };
+    }
+
+    static Object calc(String op, Object a, Object b) throws Exception {
+        if (op.equals("+") && (a instanceof String || b instanceof String)) return show(a) + show(b);
+        if (op.equals("==")) return show(a).equals(show(b));
+        if (op.equals("!=")) return !show(a).equals(show(b));
+        double x = num(a), y = num(b);
+        switch (op) {
+            case "+": return x + y;
+            case "-": return x - y;
+            case "*": return x * y;
+            case "/": if (y == 0) throw new Exception("शून्य से भाग नहीं हो सकता"); return x / y;
+            case "<": return x < y;
+            case ">": return x > y;
+            case "<=": return x <= y;
+            default: return x >= y;
+        }
+    }
+
+    Act block(DataInputStream in) throws IOException {
+        List<Act> list = new ArrayList<>();
+        for (int n = in.readInt(); n > 0; n--) {
+            int op = in.readByte();
+            if (op == 10) {
+                Val v = expr(in);
+                list.add(() -> say(show(v.get())));
+            } else if (op == 11) {
+                String t = in.readUTF();
+                Val v = expr(in);
+                if (t.endsWith(".text")) {
+                    String id = t.substring(0, t.length() - 5);
+                    list.add(() -> widgets.get(id).setText(show(v.get())));
+                } else list.add(() -> vars.put(t, v.get()));
+            } else {
+                Val c = expr(in);
+                Act yes = block(in), no = block(in);
+                list.add(() -> { if (Boolean.TRUE.equals(c.get())) yes.run(); else no.run(); });
+            }
+        }
+        return () -> { for (Act a : list) a.run(); };
+    }
+}
+PKL_END
+cat > app/build.gradle <<'PKL_END'
+plugins { id 'com.android.application' }
+android {
+    namespace 'pkl.compiler'
+    compileSdk 35
+    defaultConfig { applicationId 'com.mohit.pocket'; minSdk 26; targetSdk 35; versionCode 2; versionName '2.0' }
+    signingConfigs { debug { storeFile rootProject.file('k.p12'); storePassword 'pocketlang'; keyAlias 'pkl'; keyPassword 'pocketlang' } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies { implementation 'com.android.tools.build:apksig:8.7.3' }
+PKL_END
+cat > app/src/main/AndroidManifest.xml <<'PKL_END'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+  <application android:label="PocketCompiler" android:theme="@android:style/Theme.DeviceDefault">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>
+PKL_END
+cat > app/src/main/java/pkl/compiler/PocketLang.java <<'PKL_END'
+package pkl.compiler;
+import java.io.*;
+import java.util.*;
+import java.util.regex.*;
+
+public class PocketLang {
+    public String name, pkg;
+    public byte[] code;
+    static final Pattern TOKEN = Pattern.compile("\\s*(\\d+(?:\\.\\d+)?|\"[^\"]*\"|[A-Za-z_]\\w*(?:\\.\\w+)?|==|!=|<=|>=|[-+*/<>()])");
+    static final String[] LEVELS = {" == != < > <= >= ", " + - ", " * / "};
+    private String[] lines;
+    private int at;
+    private final Set<String> widgets = new HashSet<>(), vars = new HashSet<>();
+    private List<String> tok;
+    private int pos;
+
+    private Exception error(String msg) { return new Exception("लाइन " + at + ": " + msg); }
+
+    private String next() {
+        while (at < lines.length) {
+            String s = lines[at++].trim();
+            if (!s.isEmpty() && !s.startsWith("#")) return s;
+        }
+        return null;
+    }
+
+    private Matcher match(String s, String regex) {
+        Matcher m = Pattern.compile(regex).matcher(s);
+        return m.matches() ? m : null;
+    }
+
+    public static PocketLang compile(String src) throws Exception {
+        PocketLang p = new PocketLang();
+        p.lines = src.split("\n");
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(body);
+        int count = 0;
+        Matcher m;
+        for (String s; (s = p.next()) != null; ) {
+            if ((m = p.match(s, "app\\s+\"([^\"]+)\"")) != null) p.name = m.group(1);
+            else if ((m = p.match(s, "package\\s+\"([^\"]+)\"")) != null) p.pkg = m.group(1);
+            else if ((m = p.match(s, "label\\s+(?:([A-Za-z_]\\w*)\\s+)?\"([^\"]*)\"")) != null) {
+                String id = m.group(1) == null ? "" : m.group(1);
+                if (!id.isEmpty()) p.widgets.add(id);
+                out.writeByte(1); out.writeUTF(id); out.writeUTF(m.group(2)); count++;
+            } else if ((m = p.match(s, "input\\s+([A-Za-z_]\\w*)\\s+hint\\s+\"([^\"]*)\"(\\s+type\\s+number)?")) != null) {
+                p.widgets.add(m.group(1));
+                out.writeByte(3); out.writeUTF(m.group(1)); out.writeUTF(m.group(2)); out.writeBoolean(m.group(3) != null); count++;
+            } else if ((m = p.match(s, "var\\s+([A-Za-z_]\\w*)\\s*=(.+)")) != null) {
+                out.writeByte(4); out.writeUTF(m.group(1)); out.write(p.expr(m.group(2))); p.vars.add(m.group(1)); count++;
+            } else if ((m = p.match(s, "button\\s+\"([^\"]*)\"")) != null) {
+                String n = p.next();
+                if (n == null || !n.equals("on press")) throw p.error("button के बाद on press लिखें");
+                out.writeByte(2); out.writeUTF(m.group(1)); out.write(p.block()); count++;
+                if (!p.last.equals("end")) throw p.error("यहाँ else नहीं आ सकता");
+                if (!"end".equals(p.next())) throw p.error("button के आख़िर में एक और end लिखें");
+            } else throw p.error("समझ नहीं आया: " + s);
+        }
+        if (p.name == null) throw p.error("app \"नाम\" लिखना ज़रूरी है");
+        if (p.pkg == null || !p.pkg.matches("[a-z]\\w*(\\.[a-z]\\w*)+")) throw p.error("package \"com.naam.app\" जैसा लिखें");
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        new DataOutputStream(all).writeInt(count);
+        body.writeTo(all);
+        p.code = all.toByteArray();
+        return p;
+    }
+
+    private String last;
+
+    // end या else तक के निर्देश
+    private byte[] block() throws Exception {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(body);
+        int count = 0;
+        Matcher m;
+        for (String s; (s = next()) != null; count++) {
+            if (s.equals("end") || s.equals("else")) {
+                last = s;
+                ByteArrayOutputStream all = new ByteArrayOutputStream();
+                new DataOutputStream(all).writeInt(count);
+                body.writeTo(all);
+                return all.toByteArray();
+            }
+            if ((m = match(s, "speak\\s+(.+)")) != null) {
+                out.writeByte(10); out.write(expr(m.group(1)));
+            } else if ((m = match(s, "set\\s+([A-Za-z_]\\w*(?:\\.text)?)\\s*=(.+)")) != null) {
+                String t = m.group(1);
+                if (t.endsWith(".text") ? !widgets.contains(t.substring(0, t.length() - 5)) : !vars.contains(t))
+                    throw error(t + " पहले बनाया नहीं गया");
+                out.writeByte(11); out.writeUTF(t); out.write(expr(m.group(2)));
+            } else if ((m = match(s, "if\\s+(.+)")) != null) {
+                out.writeByte(12); out.write(expr(m.group(1))); out.write(block());
+                if (last.equals("else")) {
+                    out.write(block());
+                    if (!last.equals("end")) throw error("if के आख़िर में end लिखें");
+                } else out.writeInt(0);
+            } else throw error("समझ नहीं आया: " + s);
+        }
+        throw error("end कम है");
+    }
+
+    private byte[] expr(String s) throws Exception {
+        tok = new ArrayList<>(); pos = 0;
+        s = s.trim();
+        Matcher m = TOKEN.matcher(s);
+        int done = 0;
+        while (done < s.length() && m.find(done) && m.start() == done) { tok.add(m.group(1)); done = m.end(); }
+        if (done < s.length()) throw error("यह हिस्सा समझ नहीं आया: " + s.substring(done));
+        byte[] e = level(0);
+        if (pos < tok.size()) throw error("फ़ालतू हिस्सा: " + tok.get(pos));
+        return e;
+    }
+
+    private byte[] level(int n) throws Exception {
+        if (n == LEVELS.length) return atom();
+        byte[] left = level(n + 1);
+        while (pos < tok.size() && LEVELS[n].contains(" " + tok.get(pos) + " ")) {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(b);
+            out.writeByte(6); out.writeUTF(tok.get(pos++)); out.write(left); out.write(level(n + 1));
+            left = b.toByteArray();
+        }
+        return left;
+    }
+
+    private byte[] atom() throws Exception {
+        if (pos >= tok.size()) throw error("हिसाब अधूरा है");
+        String t = tok.get(pos++);
+        if (t.equals("(")) {
+            byte[] e = level(0);
+            if (pos >= tok.size() || !tok.get(pos++).equals(")")) throw error(") कम है");
+            return e;
+        }
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(b);
+        if (Character.isDigit(t.charAt(0))) { out.writeByte(1); out.writeDouble(Double.parseDouble(t)); }
+        else if (t.startsWith("\"")) { out.writeByte(2); out.writeUTF(t.substring(1, t.length() - 1)); }
+        else {
+            String[] part = t.split("\\.");
+            if (part.length == 1 && vars.contains(t)) { out.writeByte(3); out.writeUTF(t); }
+            else if (part.length == 2 && widgets.contains(part[0]) && (part[1].equals("text") || part[1].equals("number"))) {
+                out.writeByte(part[1].equals("text") ? 4 : 5); out.writeUTF(part[0]);
+            } else throw error(t + " पहचान में नहीं आया");
+        }
+        return b.toByteArray();
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/Apk.java <<'PKL_END'
+package pkl.compiler;
+import com.android.apksig.ApkSigner;
+import java.io.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
+import java.util.*;
+import java.util.zip.*;
+
+public class Apk {
+    static byte[] read(InputStream in) throws IOException {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] b = new byte[8192];
+        for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
+        return o.toByteArray();
+    }
+
+    // binary manifest की string table दोबारा लिखता है, ताकि नाम किसी भी लंबाई का हो सके
+    static byte[] manifest(byte[] x, Map<String, String> change) throws IOException {
+        ByteBuffer in = ByteBuffer.wrap(x).order(ByteOrder.LITTLE_ENDIAN);
+        int size = in.getInt(12), count = in.getInt(16), flags = in.getInt(24), start = 8 + in.getInt(28);
+        boolean utf8 = (flags & 256) != 0;
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        int[] offsets = new int[count];
+        for (int i = 0; i < count; i++) {
+            int p = start + in.getInt(36 + i * 4);
+            String s;
+            if (utf8) {
+                p += (x[p] & 128) != 0 ? 2 : 1;
+                int len = x[p++] & 255;
+                if ((len & 128) != 0) len = ((len & 127) << 8) | (x[p++] & 255);
+                s = new String(x, p, len, StandardCharsets.UTF_8);
+            } else s = new String(x, p + 2, (in.getShort(p) & 0xFFFF) * 2, StandardCharsets.UTF_16LE);
+            if (change.containsKey(s)) s = change.get(s);
+            offsets[i] = data.size();
+            if (utf8) {
+                byte[] b = s.getBytes(StandardCharsets.UTF_8);
+                for (int len : new int[]{s.length(), b.length}) {
+                    if (len > 127) data.write(128 | (len >> 8));
+                    data.write(len & 255);
+                }
+                data.write(b); data.write(0);
+            } else {
+                data.write(s.length() & 255); data.write(s.length() >> 8);
+                data.write(s.getBytes(StandardCharsets.UTF_16LE)); data.write(0); data.write(0);
+            }
+        }
+        while (data.size() % 4 != 0) data.write(0);
+        int pool = 28 + count * 4 + data.size();
+        ByteBuffer out = ByteBuffer.allocate(x.length - size + pool).order(ByteOrder.LITTLE_ENDIAN);
+        out.put(x, 0, 4).putInt(out.capacity()).put(x, 8, 4).putInt(pool).putInt(count).putInt(0)
+           .putInt(flags & ~1).putInt(28 + count * 4).putInt(0);
+        for (int o : offsets) out.putInt(o);
+        out.put(data.toByteArray()).put(x, 8 + size, x.length - 8 - size);
+        return out.array();
+    }
+
+    public static void build(InputStream template, PocketLang app, File out, PrivateKey key, X509Certificate cert) throws Exception {
+        File raw = new File(out.getPath() + ".tmp");
+        Map<String, String> change = new HashMap<>();
+        change.put("pkl.placeholder.app", app.pkg);
+        change.put("PKLAPPNAME", app.name);
+        try (ZipInputStream in = new ZipInputStream(template); ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(raw))) {
+            for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
+                byte[] b = read(in);
+                if (e.getName().equals("AndroidManifest.xml")) b = manifest(b, change);
+                put(zip, e.getName(), b);
+            }
+            put(zip, "assets/app.pkb", app.code);
+        }
+        ApkSigner.SignerConfig signer = new ApkSigner.SignerConfig.Builder("pkl", key, Collections.singletonList(cert)).build();
+        new ApkSigner.Builder(Collections.singletonList(signer)).setInputApk(raw).setOutputApk(out)
+            .setMinSdkVersion(26).setV1SigningEnabled(false).setV2SigningEnabled(true).build().sign();
+        raw.delete();
+    }
+
+    static void put(ZipOutputStream zip, String name, byte[] b) throws IOException {
+        ZipEntry e = new ZipEntry(name);
+        if (name.equals("resources.arsc")) {
+            CRC32 crc = new CRC32(); crc.update(b);
+            e.setMethod(ZipEntry.STORED); e.setSize(b.length); e.setCrc(crc.getValue());
+        }
+        zip.putNextEntry(e); zip.write(b); zip.closeEntry();
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/MainActivity.java <<'PKL_END'
+package pkl.compiler;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageInstaller;
+import android.os.*;
+import android.security.keystore.*;
+import android.widget.*;
+import java.io.*;
+import java.security.*;
+import java.security.cert.X509Certificate;
+
+public class MainActivity extends Activity {
+    static final String SAMPLE = "app \"कैलकुलेटर\"\npackage \"com.mohit.pklcalc\"\n\ninput first hint \"पहली संख्या\" type number\ninput second hint \"दूसरी संख्या\" type number\nlabel result \"नतीजा\"\n\nbutton \"जोड़ो\"\n  on press\n    set result.text = first.number + second.number\n    speak result.text\n  end\nend\n\nbutton \"घटाओ\"\n  on press\n    set result.text = first.number - second.number\n    speak result.text\n  end\nend\n\nbutton \"गुणा करो\"\n  on press\n    set result.text = first.number * second.number\n    speak result.text\n  end\nend\n\nbutton \"भाग दो\"\n  on press\n    if second.number == 0\n      set result.text = \"शून्य से भाग नहीं हो सकता\"\n    else\n      set result.text = first.number / second.number\n    end\n    speak result.text\n  end\nend\n";
+    EditText code;
+    TextView status;
+    LinearLayout box;
+    File apk;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setFitsSystemWindows(true);
+        status = new TextView(this);
+        status.setText("PocketCompiler 2.0 तैयार है");
+        status.setAccessibilityLiveRegion(1);
+        box.addView(status);
+        code = new EditText(this);
+        code.setHint("PocketLang कोड");
+        code.setMinLines(8);
+        code.setText(getPreferences(0).getString("code", ""));
+        box.addView(code);
+        button("नमूना कोड भरें", () -> { code.setText(SAMPLE); say("नमूना भर दिया"); });
+        button("कोड जाँचें", () -> { PocketLang.compile(code.getText().toString()); say("कोड सही है"); });
+        button("APK बनाएँ", this::build);
+        button("APK इंस्टॉल करें", this::install);
+        ScrollView s = new ScrollView(this);
+        s.addView(box);
+        setContentView(s);
+    }
+
+    interface Job { void run() throws Exception; }
+
+    void button(String text, Job job) {
+        Button btn = new Button(this);
+        btn.setText(text); btn.setAllCaps(false);
+        btn.setOnClickListener(v -> {
+            try { job.run(); } catch (Exception e) { say("गलती। " + e.getMessage()); }
+        });
+        box.addView(btn);
+    }
+
+    void say(String s) { status.setText(s); status.announceForAccessibility(s); }
+
+    @Override protected void onPause() {
+        super.onPause();
+        getPreferences(0).edit().putString("code", code.getText().toString()).apply();
+    }
+
+    void build() throws Exception {
+        apk = null;
+        PocketLang app = PocketLang.compile(code.getText().toString());
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (!ks.containsAlias("pkl")) {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder("pkl", KeyProperties.PURPOSE_SIGN)
+                .setKeySize(2048).setDigests("SHA-256").setSignaturePaddings("PKCS1").build());
+            g.generateKeyPair();
+        }
+        File out = new File(getFilesDir(), "app.apk");
+        Apk.build(getAssets().open("runtime.apk"), app, out,
+            (PrivateKey) ks.getKey("pkl", null), (X509Certificate) ks.getCertificate("pkl"));
+        apk = out;
+        say(app.name + " का APK बन गया। अब इंस्टॉल करें");
+    }
+
+    void install() throws Exception {
+        if (apk == null) throw new Exception("पहले APK बनाएँ");
+        PackageInstaller pi = getPackageManager().getPackageInstaller();
+        int id = pi.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+        try (PackageInstaller.Session s = pi.openSession(id)) {
+            try (OutputStream o = s.openWrite("base", 0, apk.length()); InputStream in = new FileInputStream(apk)) {
+                o.write(Apk.read(in));
+                s.fsync(o);
+            }
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            Intent back = new Intent(this, MainActivity.class).setAction("installed");
+            s.commit(PendingIntent.getActivity(this, id, back, flags).getIntentSender());
+        }
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        if (!"installed".equals(i.getAction())) return;
+        int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -99);
+        if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) startActivity((Intent) i.getParcelableExtra(Intent.EXTRA_INTENT));
+        else if (st == PackageInstaller.STATUS_SUCCESS) say("ऐप इंस्टॉल हो गया");
+        else say("इंस्टॉल नहीं हुआ। " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+    }
+}
+PKL_END
+base64 -d > k.p12 <<'PKL_END'
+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
+PKL_END
+cat > go.sh <<'PKL_END'
+set -e
+gradle :runtime:assembleRelease --no-daemon
+mkdir -p app/src/main/assets out
+cp runtime/build/outputs/apk/release/runtime-release-unsigned.apk app/src/main/assets/runtime.apk
+gradle :app:assembleDebug --no-daemon
+cp app/build/outputs/apk/debug/app-debug.apk out/PocketCompiler_2.0.apk
+PKL_END
