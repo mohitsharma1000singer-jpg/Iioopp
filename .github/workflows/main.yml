@@ -1,0 +1,33 @@
+name: Build PocketCompiler
+on:
+  push:
+    paths:
+      - 'pocket_v*_code.txt'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write code
+        run: |
+          F=$(ls pocket_v*_code.txt | sort -V | tail -1)
+          mkdir work
+          sed 's/\r$//' "$F" > work/build.sh
+          cd work && bash build.sh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.9'
+      - name: Build APK
+        run: cd work && bash go.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketCompiler-1.0
+          path: work/out/*.apk
