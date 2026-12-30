@@ -1,0 +1,1538 @@
+set -e
+mkdir -p runtime/src/main/java/pkl/runtime app/src/main/java/pkl/compiler
+cat > settings.gradle <<'PKL_END'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+include ':app', ':runtime'
+PKL_END
+cat > build.gradle <<'PKL_END'
+plugins { id 'com.android.application' version '8.7.3' apply false }
+PKL_END
+cat > runtime/build.gradle <<'PKL_END'
+plugins { id 'com.android.application' }
+android {
+    namespace 'pkl.runtime'
+    compileSdk 35
+    defaultConfig { applicationId 'pkl.placeholder.app'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+    lint { checkReleaseBuilds false }
+}
+PKL_END
+mkdir -p runtime/src/main/res/drawable-nodpi
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwSDgAAAIUAVF6s6xeAAAAAElFTkSuQmCC' | base64 -d > runtime/src/main/res/drawable-nodpi/icon.png
+cat > runtime/src/main/AndroidManifest.xml <<'PKL_END'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.VIBRATE"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <application android:icon="@drawable/icon" android:label="PKLAPPNAME" android:theme="@android:style/Theme.DeviceDefault">
+    <activity android:name="pkl.runtime.Main" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>
+PKL_END
+cat > runtime/src/main/java/pkl/runtime/Main.java <<'PKL_END'
+package pkl.runtime;
+import android.app.Activity;
+import android.os.Bundle;
+import android.widget.*;
+import java.io.*;
+import java.math.*;
+import java.util.*;
+
+public class Main extends Activity {
+    final Map<String, TextView> widgets = new HashMap<>();
+    final Map<String, Object> vars = new HashMap<>();
+    final Map<String, List<Object>> lists = new HashMap<>();
+    final Map<String, Func> funcs = new HashMap<>();
+    LinearLayout box, shown;
+    final Map<String, ScrollView> screens = new HashMap<>();
+    final Map<String, String> titles = new HashMap<>();
+    final Map<String, LinearLayout> boxes = new HashMap<>();
+    final List<String> history = new ArrayList<>(), saved = new ArrayList<>();
+    String current = "main";
+    Act start;
+    final Map<String, Act> events = new HashMap<>();
+    final android.os.Handler handler = new android.os.Handler();
+    android.media.ToneGenerator tone;
+    long interval;
+    Board board;
+    String response = "";
+    Object returned = "";
+
+    static class Done extends Exception {}
+    static class Func { List<String> names = new ArrayList<>(); Act body; }
+
+    class Board extends android.view.View {
+        final List<Object[]> shapes = new ArrayList<>();
+        final android.graphics.Paint paint = new android.graphics.Paint();
+        Board(String name) { super(Main.this); setContentDescription(name); setMinimumHeight(600); setFocusable(true); }
+        @Override protected void onDraw(android.graphics.Canvas c) {
+            float u = getWidth() / 100f, h = getHeight() / 100f;
+            for (Object[] o : shapes) {
+                float[] n = (float[]) o[0];
+                paint.setColor((Integer) o[1]);
+                if (n.length == 3) c.drawCircle(n[0] * u, n[1] * h, n[2] * u, paint);
+                else c.drawRect(n[0] * u, n[1] * h, (n[0] + n[2]) * u, (n[1] + n[3]) * h, paint);
+            }
+        }
+    }
+    final Runnable tick = new Runnable() {
+        public void run() {
+            handler.postDelayed(this, interval);
+            fire(events.get("timer"));
+        }
+    };
+    int steps, depth;
+
+    interface Val { Object get() throws Exception; }
+    interface Act { void run() throws Exception; }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        titles.put("main", String.valueOf(getTitle()));
+        newScreen("main");
+        shown = box;
+        try (DataInputStream in = new DataInputStream(getAssets().open("app.pkb"))) {
+            for (int n = in.readInt(); n > 0; n--) {
+                int op = in.readByte();
+                String id = in.readUTF();
+                if (op == 24) {
+                    board = new Board(in.readUTF());
+                    box.addView(board);
+                } else if (op == 22) {
+                    events.put(id, block(in));
+                } else if (op == 23) {
+                    pad(in.readUTF());
+                } else if (op == 7) {
+                    titles.put(id, in.readUTF());
+                    newScreen(id);
+                } else if (op == 9) {
+                    box = boxes.get("main");
+                } else if (op == 8) {
+                    start = block(in);
+                } else if (op == 21) {
+                    saved.add(id);
+                } else if (op == 1) {
+                    TextView t = new TextView(this);
+                    t.setText(in.readUTF()); t.setTextSize(20);
+                    add(id, t);
+                } else if (op == 3) {
+                    EditText t = new EditText(this);
+                    t.setHint(in.readUTF());
+                    if (in.readBoolean()) t.setInputType(2 | 4096 | 8192);
+                    add(id, t);
+                } else if (op == 5) {
+                    Func f = new Func();
+                    for (int k = in.readInt(); k > 0; k--) f.names.add(in.readUTF());
+                    f.body = block(in);
+                    funcs.put(id, f);
+                } else if (op == 6) {
+                    List<Object> list = new ArrayList<>();
+                    for (int k = in.readInt(); k > 0; k--) list.add(expr(in).get());
+                    lists.put(id, list);
+                } else if (op == 4) {
+                    vars.put(id, expr(in).get());
+                } else {
+                    Act act = block(in);
+                    Button btn = new Button(this);
+                    btn.setText(id); btn.setAllCaps(false);
+                    btn.setOnClickListener(v -> {
+                        fire(act);
+                    });
+                    box.addView(btn);
+                }
+            }
+        } catch (Exception e) {
+            say("ऐप का कोड नहीं चला: " + e.getMessage());
+        }
+        try {
+            load();
+            setContentView(screens.get("main"));
+            if (start != null) start.run();
+        } catch (Exception e) { say(e.getMessage()); }
+    }
+
+    void fire(Act act) {
+        if (act == null) return;
+        steps = 0; depth = 0;
+        try { act.run(); } catch (Exception e) { stopTimer(); say(e.getMessage()); }
+        save();
+    }
+
+    void stopTimer() { interval = 0; handler.removeCallbacks(tick); }
+
+    void sound(String name) {
+        if (tone == null) tone = new android.media.ToneGenerator(3, 80);
+        int type = name.equals("error") ? 97 : name.equals("tick") ? 24 : 25;
+        tone.startTone(type, name.equals("tick") ? 60 : 200);
+    }
+
+    // इशारा क्षेत्र: TalkBack में swipe "actions" menu से चलते हैं
+    void pad(String text) {
+        final String[] names = {"swipe left", "swipe right", "swipe up", "swipe down"};
+        final String[] labels = {"बाएँ swipe", "दाएँ swipe", "ऊपर swipe", "नीचे swipe"};
+        TextView t = new TextView(this);
+        t.setText(text); t.setTextSize(22); t.setGravity(17);
+        t.setMinimumHeight(700); t.setFocusable(true);
+        final float[] down = new float[2];
+        final long[] time = new long[2];
+        t.setOnTouchListener((v, e) -> {
+            if (e.getAction() == 0) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+                down[0] = e.getX(); down[1] = e.getY(); time[0] = e.getEventTime();
+            } else if (e.getAction() == 1) {
+                float x = e.getX() - down[0], y = e.getY() - down[1];
+                if (Math.max(Math.abs(x), Math.abs(y)) > 100) {
+                    int i = Math.abs(x) > Math.abs(y) ? (x < 0 ? 0 : 1) : (y < 0 ? 2 : 3);
+                    fire(events.get(names[i]));
+                } else if (e.getEventTime() - time[0] > 600) fire(events.get("long press"));
+                else if (e.getEventTime() - time[1] < 400) { time[1] = 0; fire(events.get("double tap")); }
+                else time[1] = e.getEventTime();
+            }
+            return true;
+        });
+        t.setAccessibilityDelegate(new android.view.View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(android.view.View v, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(v, info);
+                info.setClickable(true); info.setLongClickable(true);
+                info.addAction(16); info.addAction(32);
+                for (int i = 0; i < 4; i++)
+                    if (events.containsKey(names[i]))
+                        info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(0x7f000001 + i, labels[i]));
+            }
+            @Override public boolean performAccessibilityAction(android.view.View v, int action, Bundle args) {
+                if (action == 16) fire(events.get("double tap"));
+                else if (action == 32) fire(events.get("long press"));
+                else if (action >= 0x7f000001 && action <= 0x7f000004) fire(events.get(names[action - 0x7f000001]));
+                else return super.performAccessibilityAction(v, action, args);
+                return true;
+            }
+        });
+        box.addView(t);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (interval > 0) { handler.removeCallbacks(tick); handler.postDelayed(tick, interval); }
+    }
+
+    // values सिर्फ़ function के चलने तक रहती हैं
+    void call(String name, Val[] args) throws Exception {
+        step();
+        if (depth >= 50) throw new Exception("function खुद को बार-बार बुला रहा है");
+        Func f = funcs.get(name);
+        Object[] now = new Object[args.length], old = new Object[args.length];
+        for (int i = 0; i < args.length; i++) now[i] = args[i].get();
+        for (int i = 0; i < args.length; i++) old[i] = vars.put(f.names.get(i), now[i]);
+        depth++;
+        try { f.body.run(); }
+        catch (Done done) { }
+        finally {
+            depth--;
+            for (int i = args.length - 1; i >= 0; i--) vars.put(f.names.get(i), old[i]);
+        }
+    }
+
+    File userFile(String name) throws Exception {
+        if (name.isEmpty() || name.contains("/") || name.startsWith(".")) throw new Exception("फ़ाइल का नाम गलत है");
+        return new File(getFilesDir(), "user_" + name);
+    }
+
+    static String text(InputStream stream) throws Exception {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        for (int n; (n = stream.read(b)) > 0; ) {
+            o.write(b, 0, n);
+            if (o.size() > 500000) throw new Exception("फ़ाइल या जवाब बहुत बड़ा है");
+        }
+        return o.toString("UTF-8");
+    }
+
+    void fetch(String url) throws Exception {
+        if (!url.startsWith("https://")) throw new Exception("पता https:// से शुरू होना चाहिए");
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(10000);
+                try (InputStream stream = c.getInputStream()) {
+                    String body = text(stream);
+                    handler.post(() -> { response = body; fire(events.get("response")); });
+                } finally { c.disconnect(); }
+            } catch (Exception e) {
+                handler.post(() -> say("internet से जानकारी नहीं मिली"));
+            }
+        }).start();
+    }
+
+    void newScreen(String id) {
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setFitsSystemWindows(true);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        boxes.put(id, box);
+        screens.put(id, sv);
+    }
+
+    void go(String id) {
+        current = id;
+        shown = boxes.get(id);
+        setContentView(screens.get(id));
+        setTitle(titles.get(id));
+        shown.announceForAccessibility(titles.get(id));
+    }
+
+    @Override public void onBackPressed() {
+        if (history.isEmpty()) super.onBackPressed();
+        else go(history.remove(history.size() - 1));
+    }
+
+    @Override protected void onPause() { super.onPause(); handler.removeCallbacks(tick); save(); }
+
+    File dataFile() { return new File(getFilesDir(), "data.bin"); }
+
+    void write(DataOutputStream out, Object o) throws IOException {
+        out.writeBoolean(o instanceof Double);
+        if (o instanceof Double) out.writeDouble((Double) o);
+        else out.writeUTF(String.valueOf(o));
+    }
+
+    Object read(DataInputStream in) throws IOException {
+        if (in.readBoolean()) return in.readDouble();
+        return in.readUTF();
+    }
+
+    void save() {
+        if (saved.isEmpty()) return;
+        File tmp = new File(getFilesDir(), "data.tmp");
+        try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+            for (String name : saved) {
+                out.writeUTF(name);
+                boolean isList = lists.containsKey(name);
+                List<Object> values = isList ? lists.get(name) : Collections.singletonList(vars.get(name));
+                out.writeBoolean(isList);
+                out.writeInt(values.size());
+                for (Object o : values) write(out, o);
+            }
+        } catch (IOException e) { say("डेटा सहेजा नहीं जा सका"); return; }
+        if (!tmp.renameTo(dataFile())) say("डेटा सहेजा नहीं जा सका");
+    }
+
+    void load() throws IOException {
+        if (!dataFile().exists()) return;
+        try (DataInputStream in = new DataInputStream(new FileInputStream(dataFile()))) {
+            while (in.available() > 0) {
+                String name = in.readUTF();
+                boolean isList = in.readBoolean();
+                List<Object> values = new ArrayList<>();
+                for (int n = in.readInt(); n > 0; n--) values.add(read(in));
+                if (!saved.contains(name)) continue;
+                if (isList) lists.put(name, values);
+                else vars.put(name, values.get(0));
+            }
+        }
+    }
+
+    void add(String id, TextView t) { widgets.put(id, t); box.addView(t); }
+
+    void say(String s) {
+        shown.announceForAccessibility(s);
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    static String show(Object o) {
+        if (!(o instanceof Double)) return String.valueOf(o);
+        double d = (Double) o;
+        if (Double.isNaN(d) || Double.isInfinite(d)) return "संख्या बहुत बड़ी है";
+        return new BigDecimal(d).round(new MathContext(12)).stripTrailingZeros().toPlainString();
+    }
+
+    static double num(Object o) throws Exception {
+        try { return o instanceof Double ? (Double) o : Double.parseDouble(o.toString().trim()); }
+        catch (NumberFormatException e) { throw new Exception("सही संख्या लिखें"); }
+    }
+
+    Val expr(DataInputStream in) throws IOException {
+        int tag = in.readByte();
+        if (tag == 1) { double d = in.readDouble(); return () -> d; }
+        if (tag == 6) {
+            String op = in.readUTF();
+            Val a = expr(in), b = expr(in);
+            return () -> calc(op, a.get(), b.get());
+        }
+        if (tag == 14) { in.readUTF(); return () -> returned; }
+        if (tag == 11) { in.readUTF(); return () -> response; }
+        if (tag == 12) {
+            Val name = expr(in);
+            return () -> {
+                File f = userFile(show(name.get()));
+                if (!f.exists()) return "";
+                try (InputStream stream = new FileInputStream(f)) { return text(stream); }
+            };
+        }
+        if (tag == 13) {
+            Val source = expr(in), path = expr(in);
+            return () -> {
+                try {
+                    Object at = new org.json.JSONTokener(show(source.get())).nextValue();
+                    for (String key : show(path.get()).split("\\."))
+                        at = at instanceof org.json.JSONArray ? ((org.json.JSONArray) at).get(Integer.parseInt(key)) : ((org.json.JSONObject) at).get(key);
+                    return at instanceof Number ? (Object) ((Number) at).doubleValue() : String.valueOf(at);
+                } catch (Exception e) { throw new Exception("जवाब में यह जानकारी नहीं मिली"); }
+            };
+        }
+        if (tag == 10) {
+            Val low = expr(in), high = expr(in);
+            return () -> {
+                long a = Math.round(num(low.get())), b = Math.round(num(high.get()));
+                if (b < a) throw new Exception("random में पहली संख्या छोटी रखें");
+                return (double) (a + (long) Math.floor(Math.random() * (b - a + 1)));
+            };
+        }
+        String s = in.readUTF();
+        if (tag == 7) {
+            Val i = expr(in);
+            return () -> lists.get(s).get(index(s, i.get()));
+        }
+        if (tag == 8) return () -> (double) lists.get(s).size();
+        if (tag == 9) return () -> {
+            StringJoiner j = new StringJoiner(", ");
+            for (Object o : lists.get(s)) j.add(show(o));
+            return j.toString();
+        };
+        if (tag == 2) return () -> s;
+        if (tag == 3) return () -> vars.get(s);
+        if (tag == 4) return () -> widgets.get(s).getText().toString();
+        return () -> {
+            String text = widgets.get(s).getText().toString();
+            if (text.trim().isEmpty()) throw new Exception("पहले दोनों संख्याएँ या ज़रूरी बॉक्स भरें");
+            return num(text);
+        };
+    }
+
+    int index(String list, Object o) throws Exception {
+        int i = (int) num(o);
+        if (i < 1 || i > lists.get(list).size()) throw new Exception("सूची में " + i + " नंबर की चीज़ नहीं है");
+        return i - 1;
+    }
+
+    void step() throws Exception {
+        if (++steps > 10000) throw new Exception("loop बहुत लंबा चला, रोक दिया");
+    }
+
+    static Object calc(String op, Object a, Object b) throws Exception {
+        if (op.equals("+") && (a instanceof String || b instanceof String)) return show(a) + show(b);
+        if (op.equals("==")) return show(a).equals(show(b));
+        if (op.equals("!=")) return !show(a).equals(show(b));
+        double x = num(a), y = num(b);
+        switch (op) {
+            case "+": return x + y;
+            case "-": return x - y;
+            case "*": return x * y;
+            case "/": if (y == 0) throw new Exception("शून्य से भाग नहीं हो सकता"); return x / y;
+            case "<": return x < y;
+            case ">": return x > y;
+            case "<=": return x <= y;
+            default: return x >= y;
+        }
+    }
+
+    Act block(DataInputStream in) throws IOException {
+        List<Act> list = new ArrayList<>();
+        for (int n = in.readInt(); n > 0; n--) {
+            int op = in.readByte();
+            if (op == 10) {
+                Val v = expr(in);
+                list.add(() -> say(show(v.get())));
+            } else if (op == 11) {
+                String t = in.readUTF();
+                Val v = expr(in);
+                if (t.endsWith(".text")) {
+                    String id = t.substring(0, t.length() - 5);
+                    list.add(() -> widgets.get(id).setText(show(v.get())));
+                } else list.add(() -> vars.put(t, v.get()));
+            } else if (op == 19) {
+                String name = in.readUTF();
+                list.add(() -> { if (!name.equals(current)) { history.add(current); go(name); } });
+            } else if (op == 20) {
+                list.add(() -> onBackPressed());
+            } else if (op == 30) {
+                String name = in.readUTF();
+                list.add(() -> sound(name));
+            } else if (op == 31) {
+                Val v = expr(in);
+                list.add(() -> ((android.os.Vibrator) getSystemService("vibrator")).vibrate((long) Math.min(5000, Math.max(1, num(v.get())))));
+            } else if (op == 32) {
+                Val v = expr(in);
+                list.add(() -> {
+                    double sec = num(v.get());
+                    if (sec < 0.05) throw new Exception("timer कम से कम 0.05 सेकंड का रखें");
+                    stopTimer();
+                    interval = (long) (sec * 1000);
+                    handler.postDelayed(tick, interval);
+                });
+            } else if (op == 34) {
+                list.add(() -> { if (board != null) { board.shapes.clear(); board.invalidate(); } });
+            } else if (op == 35 || op == 36) {
+                Val[] v = new Val[op == 35 ? 4 : 5];
+                for (int i = 0; i < v.length; i++) v[i] = expr(in);
+                list.add(() -> {
+                    float[] at = new float[v.length - 1];
+                    for (int i = 0; i < at.length; i++) at[i] = (float) num(v[i].get());
+                    int color;
+                    try { color = android.graphics.Color.parseColor(show(v[at.length].get())); }
+                    catch (IllegalArgumentException e) { throw new Exception("रंग का नाम गलत है"); }
+                    step();
+                    if (board != null && board.shapes.size() < 2000) { board.shapes.add(new Object[]{at, color}); board.invalidate(); }
+                });
+            } else if (op == 37 || op == 38) {
+                Val name = expr(in), value = expr(in);
+                boolean append = op == 38;
+                list.add(() -> {
+                    step();
+                    try (OutputStream o = new FileOutputStream(userFile(show(name.get())), append)) {
+                        o.write(show(value.get()).getBytes("UTF-8"));
+                    }
+                });
+            } else if (op == 39) {
+                Val name = expr(in);
+                list.add(() -> userFile(show(name.get())).delete());
+            } else if (op == 40) {
+                Val url = expr(in);
+                list.add(() -> fetch(show(url.get())));
+            } else if (op == 41) {
+                Val value = expr(in);
+                list.add(() -> {
+                    android.content.Intent i = new android.content.Intent("android.intent.action.SEND");
+                    i.setType("text/plain");
+                    i.putExtra("android.intent.extra.TEXT", show(value.get()));
+                    startActivity(android.content.Intent.createChooser(i, "भेजें"));
+                });
+            } else if (op == 33) {
+                list.add(() -> stopTimer());
+            } else if (op == 13) {
+                Val times = expr(in);
+                Act body = block(in);
+                list.add(() -> { for (double k = num(times.get()); k >= 1; k--) { step(); body.run(); } });
+            } else if (op == 14) {
+                String var = in.readUTF(), name = in.readUTF();
+                Act body = block(in);
+                list.add(() -> { for (Object o : new ArrayList<>(lists.get(name))) { step(); vars.put(var, o); body.run(); } });
+            } else if (op == 15) {
+                String name = in.readUTF();
+                Val[] args = new Val[in.readInt()];
+                for (int i = 0; i < args.length; i++) args[i] = expr(in);
+                list.add(() -> call(name, args));
+            } else if (op == 42) {
+                Val v = expr(in);
+                list.add(() -> { returned = v.get(); throw new Done(); });
+            } else if (op == 16) {
+                String name = in.readUTF();
+                Val v = expr(in);
+                list.add(() -> { step(); lists.get(name).add(v.get()); });
+            } else if (op == 17) {
+                String name = in.readUTF();
+                Val v = expr(in);
+                list.add(() -> lists.get(name).remove(index(name, v.get())));
+            } else if (op == 18) {
+                String name = in.readUTF();
+                list.add(() -> lists.get(name).clear());
+            } else {
+                Val c = expr(in);
+                Act yes = block(in), no = block(in);
+                list.add(() -> { if (Boolean.TRUE.equals(c.get())) yes.run(); else no.run(); });
+            }
+        }
+        return () -> { for (Act a : list) a.run(); };
+    }
+}
+PKL_END
+cat > app/build.gradle <<'PKL_END'
+plugins { id 'com.android.application' }
+android {
+    namespace 'pkl.compiler'
+    compileSdk 35
+    defaultConfig { applicationId 'com.mohit.pocket'; minSdk 26; targetSdk 35; versionCode 13; versionName '13.0' }
+    signingConfigs { debug { storeFile rootProject.file('k.p12'); storePassword 'pocketlang'; keyAlias 'pkl'; keyPassword 'pocketlang' } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies { implementation 'com.android.tools.build:apksig:8.7.3' }
+PKL_END
+cat > app/src/main/AndroidManifest.xml <<'PKL_END'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+  <application android:allowBackup="false" android:label="PocketCompiler" android:theme="@android:style/Theme.DeviceDefault">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>
+PKL_END
+cat > app/src/main/java/pkl/compiler/PocketLang.java <<'PKL_END'
+package pkl.compiler;
+import java.io.*;
+import java.util.*;
+import java.util.regex.*;
+
+public class PocketLang {
+    public String name, pkg;
+    public boolean internet, vibrate;
+    public String iconColor, iconLetter;
+    public byte[] icon;
+    private boolean inFunction;
+    private final Map<String, Integer> arity = new HashMap<>();
+    public byte[] code;
+    static final Pattern TOKEN = Pattern.compile("\\s*(\\d+(?:\\.\\d+)?|\"[^\"]*\"|[\\p{L}_][\\p{L}\\p{M}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)?|==|!=|<=|>=|[-+*/<>(),])");
+    static final String[] LEVELS = {" == != < > <= >= ", " + - ", " * / "};
+    private String[] lines;
+    private int at;
+    private final Set<String> widgets = new HashSet<>(), vars = new HashSet<>(), lists = new HashSet<>(), funcs = new HashSet<>(), screens = new HashSet<>();
+    private List<String> tok;
+    private int pos;
+
+    private Exception error(String msg) {
+        for (int i = 0; i < libEnds.size(); i++)
+            if (at <= libEnds.get(i))
+                return new Exception("library " + libNames.get(i) + ", पंक्ति " + (at - (i == 0 ? 0 : libEnds.get(i - 1))) + ": " + msg);
+        return new Exception("लाइन " + (at - offset) + ": " + msg);
+    }
+
+    private String next() {
+        while (at < lines.length) {
+            String s = lines[at++].trim();
+            if (!s.isEmpty() && !s.startsWith("#")) return s;
+        }
+        return null;
+    }
+
+    private Matcher match(String s, String regex) {
+        Matcher m = Pattern.compile(regex).matcher(s);
+        return m.matches() ? m : null;
+    }
+
+    private int offset;
+    private final List<String> libNames = new ArrayList<>();
+    private final List<Integer> libEnds = new ArrayList<>();
+    static final String DICE = "var पासा = 0\nfunction पासा_फेंको\n set पासा = random 1 6\n sound tick\n speak \"पासा \" + पासा\nend";
+
+    private static String[] clean(String src) {
+        return Hindi.translate(src.replace('\u201C', '"').replace('\u201D', '"')).split("\n");
+    }
+
+    public static PocketLang compile(String src) throws Exception { return compile(src, name -> null); }
+
+    public static PocketLang compile(String src, java.util.function.Function<String, String> libraries) throws Exception {
+        PocketLang p = new PocketLang();
+        String[] main = clean(src);
+        List<String> merged = new ArrayList<>();
+        for (int i = 0; i < main.length; i++) {
+            Matcher use = p.match(main[i].trim(), "use\\s+\"([^\"]+)\"");
+            if (use == null) continue;
+            String name = use.group(1), text = libraries.apply(name);
+            if (text == null && Hindi.plain(name).equals(Hindi.plain("पासा"))) text = DICE;
+            if (text == null) { p.at = i + 1; throw p.error(name + " नाम की library नहीं मिली"); }
+            merged.addAll(Arrays.asList(clean(text)));
+            p.libNames.add(name);
+            p.libEnds.add(merged.size());
+            main[i] = "";
+        }
+        p.offset = merged.size();
+        merged.addAll(Arrays.asList(main));
+        p.lines = merged.toArray(new String[0]);
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(body);
+        int count = 0;
+        Matcher m;
+        p.screens.add("main");
+        boolean inScreen = false;
+        for (String line : p.lines)
+            if ((m = p.match(line.trim(), "screen\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*).*")) != null) p.screens.add(m.group(1));
+        for (String line : p.lines)
+            if ((m = p.match(line.trim(), "(?:label|input)\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+.*")) != null) p.widgets.add(m.group(1));
+        for (String line : p.lines)
+            if ((m = p.match(line.trim(), "function\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)(?:\\s*\\((.*)\\))?")) != null) {
+                p.funcs.add(m.group(1));
+                String[] names = m.group(2) == null || m.group(2).trim().isEmpty() ? new String[0] : m.group(2).split(",");
+                p.arity.put(m.group(1), names.length);
+                for (String n : names) p.vars.add(n.trim());
+            }
+        for (String s; (s = p.next()) != null; ) {
+            boolean saved = s.startsWith("saved ");
+            if (saved) {
+                s = s.substring(6).trim();
+                if ((m = p.match(s, "(?:var|list)\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*).*")) == null) throw p.error("saved के बाद var या list लिखें");
+                out.writeByte(21); out.writeUTF(m.group(1)); count++;
+            }
+            if ((m = p.match(s, "screen\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+\"([^\"]*)\"")) != null) {
+                if (inScreen) throw p.error("पहले पिछली screen को end से बंद करें");
+                inScreen = true;
+                out.writeByte(7); out.writeUTF(m.group(1)); out.writeUTF(m.group(2)); count++; continue;
+            }
+            if (s.equals("end") && inScreen) { inScreen = false; out.writeByte(9); out.writeUTF(""); count++; continue; }
+            if ((m = p.match(s, "on\\s+(swipe left|swipe right|swipe up|swipe down|double tap|long press|timer|response)")) != null) {
+                if (!m.group(1).equals("timer") && !m.group(1).equals("response")) p.needsPad = true;
+                out.writeByte(22); out.writeUTF(m.group(1)); out.write(p.block()); count++;
+                if (!p.last.equals("end")) throw p.error("यहाँ else नहीं आ सकता");
+                continue;
+            }
+            if ((m = p.match(s, "gesturepad\\s+\"([^\"]*)\"")) != null) {
+                p.hasPad = true;
+                out.writeByte(23); out.writeUTF(""); out.writeUTF(m.group(1)); count++; continue;
+            }
+            if ((m = p.match(s, "canvas\\s+\"([^\"]*)\"")) != null) {
+                out.writeByte(24); out.writeUTF(""); out.writeUTF(m.group(1)); count++; continue;
+            }
+            if ((m = p.match(s, "icon\\s+\"([^\"]+)\"(?:\\s+\"([^\"]+)\")?")) != null) {
+                p.iconColor = m.group(1); p.iconLetter = m.group(2); continue;
+            }
+            if (s.equals("on start")) {
+                out.writeByte(8); out.writeUTF(""); out.write(p.block()); count++;
+                if (!p.last.equals("end")) throw p.error("यहाँ else नहीं आ सकता");
+                continue;
+            }
+            if ((m = p.match(s, "app\\s+\"([^\"]+)\"")) != null) p.name = m.group(1);
+            else if ((m = p.match(s, "package\\s+\"([^\"]+)\"")) != null) p.pkg = m.group(1);
+            else if ((m = p.match(s, "label\\s+(?:([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+)?\"([^\"]*)\"")) != null) {
+                String id = m.group(1) == null ? "" : m.group(1);
+                if (!id.isEmpty()) p.widgets.add(id);
+                out.writeByte(1); out.writeUTF(id); out.writeUTF(m.group(2)); count++;
+            } else if ((m = p.match(s, "input\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+hint\\s+\"([^\"]*)\"(\\s+type\\s+number)?")) != null) {
+                p.widgets.add(m.group(1));
+                out.writeByte(3); out.writeUTF(m.group(1)); out.writeUTF(m.group(2)); out.writeBoolean(m.group(3) != null); count++;
+            } else if ((m = p.match(s, "var\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s*=(.+)")) != null) {
+                out.writeByte(4); out.writeUTF(m.group(1)); out.write(p.expr(m.group(2))); p.vars.add(m.group(1)); count++;
+            } else if ((m = p.match(s, "list\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)(?:\\s*=(.+))?")) != null) {
+                out.writeByte(6); out.writeUTF(m.group(1));
+                String[] items = m.group(2) == null ? new String[0] : m.group(2).split(",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)");
+                out.writeInt(items.length);
+                for (String item : items) out.write(p.expr(item));
+                p.lists.add(m.group(1)); count++;
+            } else if ((m = p.match(s, "function\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)(?:\\s*\\((.*)\\))?")) != null) {
+                if (!p.defined.add(m.group(1))) throw p.error(m.group(1) + " नाम का काम दो बार बना है");
+                out.writeByte(5); out.writeUTF(m.group(1));
+                String[] names = m.group(2) == null || m.group(2).trim().isEmpty() ? new String[0] : m.group(2).split(",");
+                out.writeInt(names.length);
+                for (String n : names) {
+                    if (!n.trim().matches("[\\p{L}_][\\p{L}\\p{M}\\p{N}_]*")) throw p.error("function के नाम ठीक से लिखें: " + n);
+                    out.writeUTF(n.trim());
+                }
+                p.inFunction = true;
+                out.write(p.block());
+                p.inFunction = false; count++;
+                if (!p.last.equals("end")) throw p.error("यहाँ else नहीं आ सकता");
+            } else if ((m = p.match(s, "button\\s+\"([^\"]*)\"")) != null) {
+                String n = p.next();
+                if (n == null || !n.equals("on press")) throw p.error("button के बाद on press लिखें");
+                out.writeByte(2); out.writeUTF(m.group(1)); out.write(p.block()); count++;
+                if (!p.last.equals("end")) throw p.error("यहाँ else नहीं आ सकता");
+                if (!"end".equals(p.next())) throw p.error("button के आख़िर में एक और end लिखें");
+            } else throw p.error("समझ नहीं आया: " + s);
+        }
+        if (p.needsPad && !p.hasPad) throw p.error("इशारों के लिए gesturepad \"नाम\" लिखें");
+        if (inScreen) throw p.error("screen के आख़िर में end लिखें");
+        if (p.name == null) throw p.error("app \"नाम\" लिखना ज़रूरी है");
+        if (p.pkg == null || !p.pkg.matches("[a-z]\\w*(\\.[a-z]\\w*)+")) throw p.error("package \"com.naam.app\" जैसा लिखें");
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        new DataOutputStream(all).writeInt(count);
+        body.writeTo(all);
+        p.code = all.toByteArray();
+        return p;
+    }
+
+    private String last;
+    private boolean needsPad, hasPad;
+    private final Set<String> defined = new HashSet<>();
+
+    // end या else तक के निर्देश
+    private byte[] block() throws Exception {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(body);
+        int count = 0;
+        Matcher m;
+        for (String s; (s = next()) != null; count++) {
+            if (s.equals("end") || s.equals("else")) {
+                last = s;
+                ByteArrayOutputStream all = new ByteArrayOutputStream();
+                new DataOutputStream(all).writeInt(count);
+                body.writeTo(all);
+                return all.toByteArray();
+            }
+            if ((m = match(s, "speak\\s+(.+)")) != null) {
+                out.writeByte(10); out.write(expr(m.group(1)));
+            } else if ((m = match(s, "set\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*(?:\\.text)?)\\s*=(.+)")) != null) {
+                String t = m.group(1);
+                if (t.endsWith(".text") ? !widgets.contains(t.substring(0, t.length() - 5)) : !vars.contains(t))
+                    throw error(t + " पहले बनाया नहीं गया");
+                out.writeByte(11); out.writeUTF(t); out.write(expr(m.group(2)));
+            } else if ((m = match(s, "if\\s+(.+)")) != null) {
+                out.writeByte(12); out.write(expr(m.group(1))); out.write(block());
+                if (last.equals("else")) {
+                    out.write(block());
+                    if (!last.equals("end")) throw error("if के आख़िर में end लिखें");
+                } else out.writeInt(0);
+            } else if ((m = match(s, "repeat\\s+(.+)")) != null) {
+                out.writeByte(13); out.write(expr(m.group(1))); loop(out);
+            } else if ((m = match(s, "for\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+in\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)")) != null) {
+                out.writeByte(14); out.writeUTF(m.group(1)); out.writeUTF(known(lists, m.group(2)));
+                vars.add(m.group(1)); loop(out);
+            } else if ((m = match(s, "open\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)")) != null) {
+                out.writeByte(19); out.writeUTF(known(screens, m.group(1)));
+            } else if ((m = match(s, "sound\\s+(ok|error|tick)")) != null) {
+                out.writeByte(30); out.writeUTF(m.group(1));
+            } else if ((m = match(s, "vibrate\\s+(.+)")) != null) {
+                vibrate = true; out.writeByte(31); out.write(expr(m.group(1)));
+            } else if ((m = match(s, "start\\s+timer\\s+(.+)")) != null) {
+                out.writeByte(32); out.write(expr(m.group(1)));
+            } else if (s.equals("erase")) {
+                out.writeByte(34);
+            } else if ((m = match(s, "circle\\s+(.+)")) != null) {
+                out.writeByte(35); draw(out, m.group(1), 4);
+            } else if ((m = match(s, "rect\\s+(.+)")) != null) {
+                out.writeByte(36); draw(out, m.group(1), 5);
+            } else if ((m = match(s, "(writefile|appendfile)\\s+(.+)")) != null) {
+                out.writeByte(m.group(1).equals("writefile") ? 37 : 38); draw(out, m.group(2), 2);
+            } else if ((m = match(s, "(deletefile|fetch|share)\\s+(.+)")) != null) {
+                if (m.group(1).equals("fetch")) internet = true;
+                out.writeByte(m.group(1).equals("deletefile") ? 39 : m.group(1).equals("fetch") ? 40 : 41); draw(out, m.group(2), 1);
+            } else if (s.equals("stop timer")) {
+                out.writeByte(33);
+            } else if (s.equals("back")) {
+                out.writeByte(20);
+            } else if ((m = match(s, "call\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)(?:\\s*\\((.*)\\))?")) != null) {
+                out.writeByte(15); out.writeUTF(known(funcs, m.group(1)));
+                List<byte[]> args = new ArrayList<>();
+                tokenize(m.group(2) == null ? "" : m.group(2));
+                while (pos < tok.size()) {
+                    args.add(level(0));
+                    if (pos < tok.size() && (!tok.get(pos++).equals(",") || pos == tok.size())) throw error("values के बीच comma लगाएँ");
+                }
+                if (args.size() != arity.get(m.group(1))) throw error(m.group(1) + " को " + arity.get(m.group(1)) + " value चाहिए");
+                out.writeInt(args.size());
+                for (byte[] a : args) out.write(a);
+            } else if ((m = match(s, "return\\s+(.+)")) != null) {
+                if (!inFunction) throw error("return (लौटाओ) सिर्फ़ function के अंदर चलता है");
+                out.writeByte(42); out.write(expr(m.group(1)));
+            } else if ((m = match(s, "add\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+(.+)")) != null) {
+                out.writeByte(16); out.writeUTF(known(lists, m.group(1))); out.write(expr(m.group(2)));
+            } else if ((m = match(s, "remove\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)\\s+(.+)")) != null) {
+                out.writeByte(17); out.writeUTF(known(lists, m.group(1))); out.write(expr(m.group(2)));
+            } else if ((m = match(s, "clear\\s+([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*)")) != null) {
+                out.writeByte(18); out.writeUTF(known(lists, m.group(1)));
+            } else throw error("समझ नहीं आया: " + s);
+        }
+        throw error("end कम है");
+    }
+
+    private void loop(DataOutputStream out) throws Exception {
+        out.write(block());
+        if (!last.equals("end")) throw error("यहाँ else नहीं आ सकता");
+    }
+
+    private String known(Set<String> names, String n) throws Exception {
+        if (!names.contains(n)) throw error(n + " पहले बनाया नहीं गया");
+        return n;
+    }
+
+    private byte[] expr(String s) throws Exception {
+        tokenize(s);
+        byte[] e = level(0);
+        if (pos < tok.size()) throw error("फ़ालतू हिस्सा: " + tok.get(pos));
+        return e;
+    }
+
+    private void draw(DataOutputStream out, String s, int count) throws Exception {
+        tokenize(s);
+        for (int i = 0; i < count; i++) out.write(atom());
+        if (pos < tok.size()) throw error("फ़ालतू हिस्सा: " + tok.get(pos));
+    }
+
+    private void tokenize(String s) throws Exception {
+        tok = new ArrayList<>(); pos = 0;
+        s = s.trim();
+        Matcher m = TOKEN.matcher(s);
+        int done = 0;
+        while (done < s.length() && m.find(done) && m.start() == done) { tok.add(m.group(1)); done = m.end(); }
+        if (done < s.length()) throw error("यह हिस्सा समझ नहीं आया: " + s.substring(done));
+    }
+
+    private byte[] level(int n) throws Exception {
+        if (n == LEVELS.length) return atom();
+        byte[] left = level(n + 1);
+        while (pos < tok.size() && LEVELS[n].contains(" " + tok.get(pos) + " ")) {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(b);
+            out.writeByte(6); out.writeUTF(tok.get(pos++)); out.write(left); out.write(level(n + 1));
+            left = b.toByteArray();
+        }
+        return left;
+    }
+
+    private byte[] atom() throws Exception {
+        if (pos >= tok.size()) throw error("हिसाब अधूरा है");
+        String t = tok.get(pos++);
+        if (t.equals("(")) {
+            byte[] e = level(0);
+            if (pos >= tok.size() || !tok.get(pos++).equals(")")) throw error(") कम है");
+            return e;
+        }
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(b);
+        if (Character.isDigit(t.charAt(0))) { out.writeByte(1); out.writeDouble(Double.parseDouble(t)); }
+        else if (t.startsWith("\"")) { out.writeByte(2); out.writeUTF(t.substring(1, t.length() - 1)); }
+        else if (t.equals("returned")) {
+            out.writeByte(14); out.writeUTF("");
+        } else if (t.equals("response")) {
+            out.writeByte(11); out.writeUTF("");
+        } else if (t.equals("readfile")) {
+            out.writeByte(12); out.write(atom());
+        } else if (t.equals("json")) {
+            out.writeByte(13); out.write(atom()); out.write(atom());
+        } else if (t.equals("random")) {
+            out.writeByte(10); out.write(atom()); out.write(atom());
+        } else if (t.equals("item")) {
+            if (pos >= tok.size()) throw error("item के बाद list का नाम लिखें");
+            out.writeByte(7); out.writeUTF(known(lists, tok.get(pos++))); out.write(atom());
+        } else if (t.endsWith(".count") && lists.contains(t.substring(0, t.length() - 6))) {
+            out.writeByte(8); out.writeUTF(t.substring(0, t.length() - 6));
+        } else if (lists.contains(t)) { out.writeByte(9); out.writeUTF(t); }
+        else {
+            String[] part = t.split("\\.");
+            if (part.length == 1 && vars.contains(t)) { out.writeByte(3); out.writeUTF(t); }
+            else if (part.length == 2 && widgets.contains(part[0]) && (part[1].equals("text") || part[1].equals("number"))) {
+                out.writeByte(part[1].equals("text") ? 4 : 5); out.writeUTF(part[0]);
+            } else throw error(t + " पहचान में नहीं आया");
+        }
+        return b.toByteArray();
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/Hindi.java <<'PKL_END'
+package pkl.compiler;
+import java.text.Normalizer;
+import java.util.*;
+import java.util.regex.*;
+
+// हिंदी keywords को कंपाइल से पहले अंग्रेज़ी में बदलता है; " " के अंदर का टेक्स्ट नहीं छूता
+public class Hindi {
+    static final String[][] WORDS = {
+        {"ऐप", "app"},
+        {"पैकेज", "package"},
+        {"लिखावट", "label"},
+        {"खाना", "input"},
+        {"संकेत", "hint"},
+        {"प्रकार संख्या", "type number"},
+        {"बटन", "button"},
+        {"शामिल करो", "use"},
+        {"आइकन", "icon"},
+        {"दबाने पर", "on press"},
+        {"खत्म", "end"},
+        {"चर", "var"},
+        {"सहेजा", "saved"},
+        {"सूची", "list"},
+        {"रखो", "set"},
+        {"अगर", "if"},
+        {"वरना", "else"},
+        {"बोलो", "speak"},
+        {"दोहराओ", "repeat"},
+        {"हर", "for"},
+        {"में", "in"},
+        {"काम", "function"},
+        {"लौटाओ", "return"},
+        {"लौटा हुआ", "returned"},
+        {"चलाओ", "call"},
+        {"जोड़ो", "add"},
+        {"हटाओ", "remove"},
+        {"खाली करो", "clear"},
+        {"चीज़", "item"},
+        {"स्क्रीन", "screen"},
+        {"खोलो", "open"},
+        {"वापस", "back"},
+        {"शुरू होने पर", "on start"},
+        {"आवाज़ ठीक", "sound ok"},
+        {"आवाज़ गलती", "sound error"},
+        {"आवाज़ टिक", "sound tick"},
+        {"कंपन", "vibrate"},
+        {"इशारा क्षेत्र", "gesturepad"},
+        {"बाएँ खिसकाने पर", "on swipe left"},
+        {"दाएँ खिसकाने पर", "on swipe right"},
+        {"ऊपर खिसकाने पर", "on swipe up"},
+        {"नीचे खिसकाने पर", "on swipe down"},
+        {"दो बार छूने पर", "on double tap"},
+        {"देर तक दबाने पर", "on long press"},
+        {"घड़ी पर", "on timer"},
+        {"घड़ी शुरू", "start timer"},
+        {"घड़ी रोको", "stop timer"},
+        {"अनियमित", "random"},
+        {"मैदान", "canvas"},
+        {"मिटाओ", "erase"},
+        {"गोला", "circle"},
+        {"आयत", "rect"},
+        {"मँगाओ", "fetch"},
+        {"जवाब आने पर", "on response"},
+        {"जवाब", "response"},
+        {"जेसन", "json"},
+        {"फ़ाइल लिखो", "writefile"},
+        {"फ़ाइल जोड़ो", "appendfile"},
+        {"फ़ाइल पढ़ो", "readfile"},
+        {"फ़ाइल मिटाओ", "deletefile"},
+        {"भेजो", "share"},
+        {".पाठ", ".text"},
+        {".संख्या", ".number"},
+        {".गिनती", ".count"}};
+
+    // नुक्ता और चंद्रबिंदु के फ़र्क से गलती न हो
+    static String plain(String s) {
+        s = Normalizer.normalize(s, Normalizer.Form.NFD).replace("\u093C", "").replace('\u0901', '\u0902');
+        for (int d = 0; d < 10; d++) s = s.replace((char) ('\u0966' + d), (char) ('0' + d));
+        return s;
+    }
+
+    static String translate(String src) {
+        String[][] words = WORDS.clone();
+        Arrays.sort(words, (a, b) -> b[0].length() - a[0].length());
+        List<Pattern> patterns = new ArrayList<>();
+        String letter = "[\\p{L}\\p{M}\\p{N}_]";
+        for (String[] w : words) {
+            String key = plain(w[0]);
+            String start = key.startsWith(".") ? "" : "(?<!" + letter + ")";
+            patterns.add(Pattern.compile(start + key.replace(".", "\\.").replace(" ", "\\s+") + "(?!" + letter + ")"));
+        }
+        StringBuilder out = new StringBuilder();
+        for (String line : src.split("\n", -1)) {
+            String[] part = line.split("\"", -1);
+            for (int i = 0; i < part.length; i += 2) {
+                part[i] = plain(part[i]);
+                for (int k = 0; k < words.length; k++) part[i] = patterns.get(k).matcher(part[i]).replaceAll(words[k][1]);
+            }
+            out.append(String.join("\"", part)).append('\n');
+        }
+        return out.toString();
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/Keys.java <<'PKL_END'
+package pkl.compiler;
+import java.io.*;
+import java.math.BigInteger;
+import java.security.*;
+import java.security.cert.*;
+import java.security.spec.PKCS8EncodedKeySpec;
+import javax.crypto.*;
+import javax.crypto.spec.*;
+
+// backup हो सकने वाली signing key
+public class Keys {
+    public final PrivateKey key;
+    public final X509Certificate cert;
+
+    Keys(PrivateKey key, X509Certificate cert) { this.key = key; this.cert = cert; }
+
+    static byte[] der(int tag, byte[]... parts) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream(), out = new ByteArrayOutputStream();
+        for (byte[] p : parts) body.write(p);
+        int n = body.size();
+        out.write(tag);
+        if (n < 128) out.write(n);
+        else if (n < 256) { out.write(0x81); out.write(n); }
+        else { out.write(0x82); out.write(n >> 8); out.write(n & 255); }
+        body.writeTo(out);
+        return out.toByteArray();
+    }
+
+    static Keys create() throws Exception {
+        KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
+        g.initialize(2048);
+        KeyPair pair = g.generateKeyPair();
+        byte[] alg = der(0x30, new byte[]{6, 9, 42, (byte) 134, 72, (byte) 134, (byte) 247, 13, 1, 1, 11, 5, 0});
+        byte[] name = der(0x30, der(0x31, der(0x30, new byte[]{6, 3, 85, 4, 3}, der(12, "PocketCompiler".getBytes("UTF-8")))));
+        byte[] valid = der(0x30, der(0x17, "260101000000Z".getBytes("UTF-8")), der(0x18, "20560101000000Z".getBytes("UTF-8")));
+        byte[] serial = der(2, BigInteger.valueOf(System.currentTimeMillis()).toByteArray());
+        byte[] tbs = der(0x30, serial, alg, name, valid, name, pair.getPublic().getEncoded());
+        Signature sig = Signature.getInstance("SHA256withRSA");
+        sig.initSign(pair.getPrivate());
+        sig.update(tbs);
+        byte[] cert = der(0x30, tbs, alg, der(3, new byte[]{0}, sig.sign()));
+        return new Keys(pair.getPrivate(), parse(cert));
+    }
+
+    static X509Certificate parse(byte[] b) throws Exception {
+        return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(b));
+    }
+
+    byte[] bytes() throws Exception {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(b);
+        for (byte[] part : new byte[][]{key.getEncoded(), cert.getEncoded()}) { out.writeInt(part.length); out.write(part); }
+        return b.toByteArray();
+    }
+
+    static Keys from(byte[] data) throws Exception {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
+        byte[] k = new byte[in.readInt()]; in.readFully(k);
+        byte[] c = new byte[in.readInt()]; in.readFully(c);
+        return new Keys(KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(k)), parse(c));
+    }
+
+    static Cipher cipher(int mode, String password, byte[] salt, byte[] iv) throws Exception {
+        byte[] k = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(new PBEKeySpec(password.toCharArray(), salt, 100000, 256)).getEncoded();
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(mode, new SecretKeySpec(k, "AES"), new GCMParameterSpec(128, iv));
+        return c;
+    }
+
+    // backup फ़ाइल password से बंद रहती है
+    byte[] backup(String password) throws Exception {
+        byte[] salt = new byte[16], iv = new byte[12];
+        new SecureRandom().nextBytes(salt); new SecureRandom().nextBytes(iv);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(salt); out.write(iv);
+        out.write(cipher(Cipher.ENCRYPT_MODE, password, salt, iv).doFinal(bytes()));
+        return out.toByteArray();
+    }
+
+    static Keys restore(byte[] file, String password) throws Exception {
+        if (file.length < 64) throw new Exception("यह backup फ़ाइल नहीं है");
+        byte[] salt = java.util.Arrays.copyOfRange(file, 0, 16), iv = java.util.Arrays.copyOfRange(file, 16, 28);
+        try { return from(cipher(Cipher.DECRYPT_MODE, password, salt, iv).doFinal(file, 28, file.length - 28)); }
+        catch (AEADBadTagException e) { throw new Exception("password गलत है या फ़ाइल खराब है"); }
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/Apk.java <<'PKL_END'
+package pkl.compiler;
+import com.android.apksig.ApkSigner;
+import java.io.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
+import java.util.*;
+import java.util.zip.*;
+
+public class Apk {
+    static byte[] read(InputStream in) throws IOException {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] b = new byte[8192];
+        for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
+        return o.toByteArray();
+    }
+
+    // binary manifest की string table दोबारा लिखता है, ताकि नाम किसी भी लंबाई का हो सके
+    static byte[] manifest(byte[] x, Map<String, String> change, Set<String> drop) throws IOException {
+        String[] strings = new String[ByteBuffer.wrap(x).order(ByteOrder.LITTLE_ENDIAN).getInt(16)];
+        ByteBuffer in = ByteBuffer.wrap(x).order(ByteOrder.LITTLE_ENDIAN);
+        int size = in.getInt(12), count = in.getInt(16), flags = in.getInt(24), start = 8 + in.getInt(28);
+        boolean utf8 = (flags & 256) != 0;
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        int[] offsets = new int[count];
+        for (int i = 0; i < count; i++) {
+            int p = start + in.getInt(36 + i * 4);
+            String s;
+            if (utf8) {
+                p += (x[p] & 128) != 0 ? 2 : 1;
+                int len = x[p++] & 255;
+                if ((len & 128) != 0) len = ((len & 127) << 8) | (x[p++] & 255);
+                s = new String(x, p, len, StandardCharsets.UTF_8);
+            } else s = new String(x, p + 2, (in.getShort(p) & 0xFFFF) * 2, StandardCharsets.UTF_16LE);
+            if (change.containsKey(s)) s = change.get(s);
+            strings[i] = s;
+            offsets[i] = data.size();
+            if (utf8) {
+                byte[] b = s.getBytes(StandardCharsets.UTF_8);
+                for (int len : new int[]{s.length(), b.length}) {
+                    if (len > 127) data.write(128 | (len >> 8));
+                    data.write(len & 255);
+                }
+                data.write(b); data.write(0);
+            } else {
+                data.write(s.length() & 255); data.write(s.length() >> 8);
+                data.write(s.getBytes(StandardCharsets.UTF_16LE)); data.write(0); data.write(0);
+            }
+        }
+        while (data.size() % 4 != 0) data.write(0);
+        int pool = 28 + count * 4 + data.size();
+        ByteBuffer out = ByteBuffer.allocate(x.length - size + pool).order(ByteOrder.LITTLE_ENDIAN);
+        out.put(x, 0, 4).putInt(out.capacity()).put(x, 8, 4).putInt(pool).putInt(count).putInt(0)
+           .putInt(flags & ~1).putInt(28 + count * 4).putInt(0);
+        for (int o : offsets) out.putInt(o);
+        out.put(data.toByteArray());
+        boolean skip = false;
+        for (int p = 8 + size; p < x.length; p += in.getInt(p + 4)) {
+            int type = in.getShort(p) & 0xFFFF;
+            if (type == 0x102 && strings[in.getInt(p + 20)].equals("uses-permission")
+                    && drop.contains(strings[in.getInt(p + 16 + (in.getShort(p + 24) & 0xFFFF) + 8)])) { skip = true; continue; }
+            if (type == 0x103 && skip) { skip = false; continue; }
+            out.put(x, p, in.getInt(p + 4));
+        }
+        out.putInt(4, out.position());
+        return Arrays.copyOf(out.array(), out.position());
+    }
+
+    public static void build(InputStream template, PocketLang app, File out, PrivateKey key, X509Certificate cert) throws Exception {
+        File raw = new File(out.getPath() + ".tmp");
+        Map<String, String> change = new HashMap<>();
+        change.put("pkl.placeholder.app", app.pkg);
+        change.put("PKLAPPNAME", app.name);
+        Set<String> drop = new HashSet<>();
+        if (!app.internet) drop.add("android.permission.INTERNET");
+        if (!app.vibrate) drop.add("android.permission.VIBRATE");
+        try (ZipInputStream in = new ZipInputStream(template); ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(raw))) {
+            for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
+                byte[] b = read(in);
+                if (e.getName().equals("AndroidManifest.xml")) b = manifest(b, change, drop);
+                if (app.icon != null && e.getName().startsWith("res/") && e.getName().endsWith(".png")) b = app.icon;
+                put(zip, e.getName(), b);
+            }
+            put(zip, "assets/app.pkb", app.code);
+        }
+        ApkSigner.SignerConfig signer = new ApkSigner.SignerConfig.Builder("pkl", key, Collections.singletonList(cert)).build();
+        new ApkSigner.Builder(Collections.singletonList(signer)).setInputApk(raw).setOutputApk(out)
+            .setMinSdkVersion(26).setV1SigningEnabled(false).setV2SigningEnabled(true).build().sign();
+        raw.delete();
+    }
+
+    static void put(ZipOutputStream zip, String name, byte[] b) throws IOException {
+        ZipEntry e = new ZipEntry(name);
+        if (name.equals("resources.arsc")) {
+            CRC32 crc = new CRC32(); crc.update(b);
+            e.setMethod(ZipEntry.STORED); e.setSize(b.length); e.setCrc(crc.getValue());
+        }
+        zip.putNextEntry(e); zip.write(b); zip.closeEntry();
+    }
+}
+PKL_END
+cat > app/src/main/java/pkl/compiler/MainActivity.java <<'PKL_END'
+package pkl.compiler;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageInstaller;
+import android.os.*;
+import android.security.keystore.*;
+import android.widget.*;
+import java.io.*;
+import java.security.*;
+import java.security.cert.X509Certificate;
+import java.util.*;
+
+public class MainActivity extends Activity {
+    static final String SAMPLE = "ऐप \"काम और values\"\nपैकेज \"com.mohit.kaam\"\n\nखाना पहली संकेत \"पहली संख्या\" प्रकार संख्या\nखाना दूसरी संकेत \"दूसरी संख्या\" प्रकार संख्या\nलिखावट नतीजा \"नतीजा यहाँ आएगा\"\n\nकाम जोड़(क, ख)\n  लौटाओ क + ख\nखत्म\n\nकाम सुनाओ(शीर्षक, मान)\n  रखो नतीजा.पाठ = शीर्षक + \" \" + मान\n  बोलो नतीजा.पाठ\nखत्म\n\nबटन \"जोड़ो और दुगना करो\"\n  दबाने पर\n    चलाओ जोड़(पहली.संख्या, दूसरी.संख्या)\n    चलाओ जोड़(लौटा हुआ, लौटा हुआ)\n    चलाओ सुनाओ(\"दुगना जोड़\", लौटा हुआ)\n  खत्म\nखत्म\n";
+    EditText code;
+    TextView status;
+    LinearLayout box;
+    File apk;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setFitsSystemWindows(true);
+        status = new TextView(this);
+        status.setText("PocketCompiler 13.0 तैयार है");
+        status.setAccessibilityLiveRegion(1);
+        box.addView(status);
+        code = new EditText(this);
+        code.setHint("PocketLang कोड");
+        code.setMinLines(8);
+        code.setText(getPreferences(0).getString("code", ""));
+        box.addView(code);
+        button("फ़ाइल खोलें", () -> pick(Intent.ACTION_OPEN_DOCUMENT, 1));
+        button("फ़ाइल सहेजें", () -> pick(Intent.ACTION_CREATE_DOCUMENT, 2));
+        button("library के रूप में सहेजें", this::saveLibrary);
+        button("मेरी libraries", this::showLibraries);
+        button("signing key का backup", this::backupKey);
+        button("signing key वापस लाएँ", () -> chooseKeyFile(Intent.ACTION_OPEN_DOCUMENT, 4));
+        button("नमूना कोड भरें", () -> { code.setText(SAMPLE); say("नमूना भर दिया"); });
+        button("कोड जाँचें", () -> { PocketLang.compile(code.getText().toString(), this::library); say("कोड सही है"); });
+        button("कोड साफ़ करें", () -> new AlertDialog.Builder(this)
+            .setMessage("बॉक्स का सारा कोड मिटाएँ?")
+            .setPositiveButton("हाँ, मिटाएँ", (d, w) -> { code.setText(""); apk = null; say("बॉक्स साफ़ हो गया"); })
+            .setNegativeButton("नहीं", null).show());
+        button("APK बनाएँ", this::build);
+        button("APK इंस्टॉल करें", this::install);
+        ScrollView s = new ScrollView(this);
+        s.addView(box);
+        setContentView(s);
+    }
+
+    interface Job { void run() throws Exception; }
+
+    void button(String text, Job job) {
+        Button btn = new Button(this);
+        btn.setText(text); btn.setAllCaps(false);
+        btn.setOnClickListener(v -> {
+            try { job.run(); } catch (Exception e) { showError(e); }
+        });
+        box.addView(btn);
+    }
+
+    String library(String name) {
+        File f = new File(getFilesDir(), "lib_" + name + ".pkl");
+        if (name.contains("/") || !f.exists()) return null;
+        try (InputStream in = new FileInputStream(f)) { return new String(Apk.read(in), "UTF-8"); }
+        catch (IOException e) { return null; }
+    }
+
+    void saveLibrary() {
+        EditText name = new EditText(this);
+        name.setHint("library का नाम");
+        new AlertDialog.Builder(this).setTitle("library सहेजें").setView(name)
+            .setPositiveButton("सहेजें", (d, w) -> {
+                String n = name.getText().toString().trim();
+                if (n.isEmpty() || n.contains("/")) { say("नाम ठीक से लिखें"); return; }
+                try (OutputStream o = new FileOutputStream(new File(getFilesDir(), "lib_" + n + ".pkl"))) {
+                    o.write(code.getText().toString().getBytes("UTF-8"));
+                    say(n + " library सहेज ली गई");
+                } catch (IOException e) { showError(e); }
+            })
+            .setNegativeButton("रद्द करें", null).show();
+    }
+
+    void showLibraries() {
+        List<String> names = new ArrayList<>();
+        for (String f : fileList())
+            if (f.startsWith("lib_")) names.add(f.substring(4, f.length() - 4));
+        if (names.isEmpty()) { say("अभी कोई library सहेजी नहीं है"); return; }
+        new AlertDialog.Builder(this).setTitle("खोलने के लिए चुनें")
+            .setItems(names.toArray(new String[0]), (d, i) -> { code.setText(library(names.get(i))); say(names.get(i) + " खुल गई"); })
+            .setNegativeButton("बंद करें", null).show();
+    }
+
+    void pick(String action, int request) {
+        Intent i = new Intent(action).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(request == 1 ? "*/*" : "application/octet-stream");
+        if (request == 2) i.putExtra(Intent.EXTRA_TITLE, "mera_app.pkl");
+        startActivityForResult(i, request);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (result != RESULT_OK || data == null) return;
+        if (request >= 3) { askPassword(data.getData(), request == 3); return; }
+        try {
+            if (request == 1) {
+                try (InputStream in = getContentResolver().openInputStream(data.getData())) {
+                    code.setText(new String(Apk.read(in), "UTF-8"));
+                }
+                apk = null;
+                say("फ़ाइल खुल गई");
+            } else {
+                try (OutputStream o = getContentResolver().openOutputStream(data.getData(), "wt")) {
+                    o.write(code.getText().toString().getBytes("UTF-8"));
+                }
+                say("फ़ाइल सहेज ली गई");
+            }
+        } catch (Exception e) { showError(e); }
+    }
+
+    // गलती बताकर कर्सर उसी लाइन पर ले जाता है
+    void showError(Exception e) {
+        String message = "गलती। " + e.getMessage();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("लाइन (\\d+)").matcher(message);
+        if (m.find()) {
+            String[] lines = code.getText().toString().split("\n", -1);
+            int n = Math.min(Integer.parseInt(m.group(1)), lines.length) - 1, start = 0;
+            if (n >= 0) {
+                for (int i = 0; i < n; i++) start += lines[i].length() + 1;
+                code.requestFocus();
+                code.setSelection(start, start + lines[n].length());
+                message += "। लाइन में लिखा है: " + lines[n].trim();
+            }
+        }
+        say(message);
+    }
+
+    void say(String s) { status.setText(s); status.announceForAccessibility(s); }
+
+    @Override protected void onPause() {
+        super.onPause();
+        getPreferences(0).edit().putString("code", code.getText().toString()).apply();
+    }
+
+    void build() throws Exception {
+        apk = null;
+        PocketLang app = PocketLang.compile(code.getText().toString(), this::library);
+        Keys keys = keys();
+        app.icon = icon(app);
+        File out = new File(getFilesDir(), "app.apk");
+        Apk.build(getAssets().open("runtime.apk"), app, out,
+            keys.key, keys.cert);
+        apk = out;
+        say(app.name + " का APK बन गया। अब इंस्टॉल करें");
+    }
+
+    // रंग और पहले अक्षर से icon बनाता है
+    byte[] icon(PocketLang app) throws Exception {
+        String[] names = {"लाल", "हरा", "नीला", "पीला", "काला", "बैंगनी", "नारंगी"};
+        String[] codes = {"#C62828", "#2E7D32", "#1565C0", "#F9A825", "#212121", "#6A1B9A", "#EF6C00"};
+        String color = app.iconColor;
+        if (color == null) color = codes[(app.pkg.hashCode() & 0x7fffffff) % codes.length];
+        for (int i = 0; i < names.length; i++) if (names[i].equals(color)) color = codes[i];
+        int paintColor;
+        try { paintColor = android.graphics.Color.parseColor(color); }
+        catch (IllegalArgumentException e) { throw new Exception("आइकन का रंग गलत है: " + color); }
+        String letter = app.iconLetter != null ? app.iconLetter : app.name;
+        java.util.regex.Matcher first = java.util.regex.Pattern.compile("\\P{M}\\p{M}*").matcher(letter);
+        letter = first.find() ? first.group() : "P";
+        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(192, 192, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(bitmap);
+        android.graphics.Paint paint = new android.graphics.Paint(1);
+        paint.setColor(paintColor);
+        c.drawCircle(96, 96, 96, paint);
+        paint.setColor(android.graphics.Color.WHITE);
+        paint.setTextSize(104);
+        paint.setTextAlign(android.graphics.Paint.Align.CENTER);
+        c.drawText(letter, 96, 132, paint);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+        return out.toByteArray();
+    }
+
+    File keyFile() { return new File(getFilesDir(), "signing.key"); }
+
+    boolean oldKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        return ks.containsAlias("pkl");
+    }
+
+    // नई backup वाली key, वरना पुरानी phone वाली key
+    Keys keys() throws Exception {
+        if (keyFile().exists()) {
+            try (InputStream in = new FileInputStream(keyFile())) { return Keys.from(Apk.read(in)); }
+        }
+        if (oldKey()) {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            return new Keys((PrivateKey) ks.getKey("pkl", null), (X509Certificate) ks.getCertificate("pkl"));
+        }
+        Keys made = Keys.create();
+        store(made);
+        return made;
+    }
+
+    void store(Keys k) throws Exception {
+        try (OutputStream o = new FileOutputStream(keyFile())) { o.write(k.bytes()); }
+    }
+
+    void backupKey() throws Exception {
+        if (keyFile().exists() || !oldKey()) { keys(); chooseKeyFile(Intent.ACTION_CREATE_DOCUMENT, 3); return; }
+        new AlertDialog.Builder(this)
+            .setMessage("पुरानी key का backup नहीं हो सकता। नई key बनाने पर पहले बनाए ऐप अपडेट नहीं होंगे, उन्हें हटाकर दोबारा इंस्टॉल करना होगा और उनका डेटा मिट जाएगा। नई key बनाएँ?")
+            .setPositiveButton("हाँ, बनाएँ", (d, w) -> {
+                try { store(Keys.create()); apk = null; chooseKeyFile(Intent.ACTION_CREATE_DOCUMENT, 3); }
+                catch (Exception e) { showError(e); }
+            })
+            .setNegativeButton("नहीं", null).show();
+    }
+
+    void chooseKeyFile(String action, int request) {
+        Intent i = new Intent(action).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(request == 3 ? "application/octet-stream" : "*/*");
+        if (request == 3) i.putExtra(Intent.EXTRA_TITLE, "pocket_key_backup.pklkey");
+        startActivityForResult(i, request);
+    }
+
+    void askPassword(android.net.Uri uri, boolean save) {
+        EditText pass = new EditText(this);
+        pass.setHint("password, कम से कम 8 अक्षर");
+        pass.setInputType(129);
+        new AlertDialog.Builder(this).setTitle(save ? "backup का password रखें" : "backup का password लिखें").setView(pass)
+            .setPositiveButton("ठीक", (d, w) -> {
+                try {
+                    String p = pass.getText().toString();
+                    if (save) {
+                        if (p.length() < 8) throw new Exception("password कम से कम 8 अक्षर का रखें, backup दोबारा करें");
+                        byte[] data = keys().backup(p);
+                        try (OutputStream o = getContentResolver().openOutputStream(uri, "wt")) { o.write(data); }
+                        say("key का backup बन गया");
+                    } else {
+                        try (InputStream in = getContentResolver().openInputStream(uri)) { store(Keys.restore(Apk.read(in), p)); }
+                        apk = null;
+                        say("key वापस आ गई");
+                    }
+                } catch (Exception e) { showError(e); }
+            })
+            .setNegativeButton("रद्द करें", null).show();
+    }
+
+    void install() throws Exception {
+        if (apk == null) throw new Exception("पहले APK बनाएँ");
+        PackageInstaller pi = getPackageManager().getPackageInstaller();
+        int id = pi.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+        try (PackageInstaller.Session s = pi.openSession(id)) {
+            try (OutputStream o = s.openWrite("base", 0, apk.length()); InputStream in = new FileInputStream(apk)) {
+                o.write(Apk.read(in));
+                s.fsync(o);
+            }
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            Intent back = new Intent(this, MainActivity.class).setAction("installed");
+            s.commit(PendingIntent.getActivity(this, id, back, flags).getIntentSender());
+        }
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        if (!"installed".equals(i.getAction())) return;
+        int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -99);
+        if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) startActivity((Intent) i.getParcelableExtra(Intent.EXTRA_INTENT));
+        else if (st == PackageInstaller.STATUS_SUCCESS) say("ऐप इंस्टॉल हो गया");
+        else say("इंस्टॉल नहीं हुआ। " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+    }
+}
+PKL_END
+base64 -d > k.p12 <<'PKL_END'
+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
+PKL_END
+cat > go.sh <<'PKL_END'
+set -e
+gradle :runtime:assembleRelease --no-daemon
+mkdir -p app/src/main/assets out
+cp runtime/build/outputs/apk/release/runtime-release-unsigned.apk app/src/main/assets/runtime.apk
+gradle :app:assembleDebug --no-daemon
+cp app/build/outputs/apk/debug/app-debug.apk out/PocketCompiler_13.0.apk
+PKL_END
